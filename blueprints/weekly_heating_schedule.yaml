@@ -8,6 +8,7 @@ blueprint:
       • 4 configurable daily time slots (e.g. Wake, Day, Evening, Night)
       • Independent presets for weekdays, Saturdays and Sundays per slot
       • Presence-based away mode – applies a vacation preset when nobody is home
+      • Comfort mode sensor override – applies a selectable comfort preset
       • Schedule pause switch – toggle an input_boolean to suspend the schedule
       • Home Assistant restart recovery – applies the correct slot after an HA restart
       • Optional transition notifications before each slot change
@@ -436,6 +437,48 @@ blueprint:
             - label: Activity
               value: activity
 
+    # ── Comfort mode override ─────────────────────────────────────────────
+    comfort_mode_entities:
+      name: "Comfort mode sensor(s)"
+      description: >
+        One or more sensors that indicate comfort mode. While any selected
+        sensor is active, the comfort preset is applied. When all sensors
+        become inactive, the normal schedule or presence logic resumes.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: binary_sensor
+            - domain: input_boolean
+            - domain: person
+            - domain: device_tracker
+            - domain: sensor
+
+    comfort_mode_preset:
+      name: "Comfort mode preset"
+      description: Preset applied while any comfort mode sensor is active.
+      default: comfort
+      selector:
+        select:
+          options:
+            - label: "None (normal)"
+              value: none
+            - label: Eco
+              value: eco
+            - label: Away
+              value: away
+            - label: Boost
+              value: boost
+            - label: Comfort
+              value: comfort
+            - label: Home
+              value: home
+            - label: Sleep
+              value: sleep
+            - label: Activity
+              value: activity
+
     # ── Pause switch ──────────────────────────────────────────────────────
     enable_pause_switch:
       name: "⏸ Enable schedule pause switch"
@@ -520,6 +563,15 @@ variables:
     {{ sel | default([], true) | select('string') | reject('eq', '') | list }}
     {%- endif -%}
   vacation_preset: !input vacation_preset
+  comfort_mode_selection: !input comfort_mode_entities
+  comfort_mode_entities: >
+    {%- set sel = comfort_mode_selection -%}
+    {%- if sel is string -%}
+    {{ [sel] if sel else [] }}
+    {%- else -%}
+    {{ sel | default([], true) | select('string') | reject('eq', '') | list }}
+    {%- endif -%}
+  comfort_mode_preset: !input comfort_mode_preset
   enable_pause_switch: !input enable_pause_switch
   pause_switch_selection: !input pause_switch
   pause_switch_entities: >
@@ -641,6 +693,24 @@ variables:
     {{ ns.paused }}
     {%- endif -%}
 
+  # ── Is comfort mode currently active? ─────────────────────────────────
+  comfort_mode_active: >
+    {%- if comfort_mode_entities | count == 0 -%}
+    {{ false }}
+    {%- else -%}
+    {%- set ns = namespace(active=false) -%}
+    {%- for entity in comfort_mode_entities -%}
+    {%- set state = states(entity) | lower -%}
+    {%- if state in ['on', 'home', 'active', 'open', 'detected', 'occupied', 'yes', 'true'] -%}
+    {%- set ns.active = true -%}
+    {%- elif state not in ['unknown', 'unavailable', 'none', 'off', 'not_home', 'away', 'inactive', 'closed', 'clear', 'no', 'false', '0', ''] -%}
+    {%- set number = state | float(0) -%}
+    {%- if number > 0 -%}{%- set ns.active = true -%}{%- endif -%}
+    {%- endif -%}
+    {%- endfor -%}
+    {{ ns.active }}
+    {%- endif -%}
+
 
 # ── Triggers ─────────────────────────────────────────────────────────────────
 trigger:
@@ -715,6 +785,11 @@ trigger:
       minutes: 2
     id: left_home
 
+  # Comfort mode: any selected sensor changed state
+  - platform: state
+    entity_id: !input comfort_mode_entities
+    id: comfort_changed
+
 
 # ── Conditions ────────────────────────────────────────────────────────────────
 condition: []
@@ -723,6 +798,69 @@ condition: []
 # ── Actions ───────────────────────────────────────────────────────────────────
 action:
   - choose:
+
+      # ════════════════════════════════════════════════════════════════════════
+      # COMFORT MODE sensor changed
+      # ════════════════════════════════════════════════════════════════════════
+      - conditions:
+          - condition: trigger
+            id: comfort_changed
+        sequence:
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ comfort_mode_active and not schedule_paused }}"
+                sequence:
+                  - service: climate.set_preset_mode
+                    data:
+                      preset_mode: "{{ comfort_mode_preset }}"
+                    target: !input thermostat_target
+                  - if:
+                      - condition: template
+                        value_template: "{{ enable_notify and notify_target != '' }}"
+                    then:
+                      - service: "{{ notify_target }}"
+                        data:
+                          title: "BT Schedule – Comfort mode"
+                          message: >
+                            🌡 Comfort mode active – applied
+                            '{{ comfort_mode_preset }}' preset.
+              - conditions:
+                  - condition: template
+                    value_template: "{{ schedule_paused }}"
+                sequence: []
+              - conditions:
+                  - condition: template
+                    value_template: "{{ enable_presence_mode and not anyone_home }}"
+                sequence:
+                  - service: climate.set_preset_mode
+                    data:
+                      preset_mode: "{{ vacation_preset }}"
+                    target: !input thermostat_target
+                  - if:
+                      - condition: template
+                        value_template: "{{ enable_notify and notify_target != '' }}"
+                    then:
+                      - service: "{{ notify_target }}"
+                        data:
+                          title: "BT Schedule – Comfort mode ended"
+                          message: >
+                            Nobody home – applied '{{ vacation_preset }}' preset.
+            default:
+              - service: climate.set_preset_mode
+                data:
+                  preset_mode: "{{ current_schedule_preset }}"
+                target: !input thermostat_target
+              - if:
+                  - condition: template
+                    value_template: "{{ enable_notify and notify_target != '' }}"
+                then:
+                  - service: "{{ notify_target }}"
+                    data:
+                      title: "BT Schedule – Comfort mode ended"
+                      message: >
+                        Comfort mode ended – resumed Slot {{ active_slot }}
+                        preset '{{ current_schedule_preset }}'.
 
       # ════════════════════════════════════════════════════════════════════════
       # SLOT 1 fired
@@ -739,6 +877,25 @@ action:
             value_template: "{{ not schedule_paused }}"
         sequence:
           - choose:
+              # ── Comfort mode override ───────────────────────────────────
+              - conditions:
+                  - condition: template
+                    value_template: "{{ comfort_mode_active and not schedule_paused }}"
+                sequence:
+                  - service: climate.set_preset_mode
+                    data:
+                      preset_mode: "{{ comfort_mode_preset }}"
+                    target: !input thermostat_target
+                  - if:
+                      - condition: template
+                        value_template: "{{ enable_notify and notify_target != '' }}"
+                    then:
+                      - service: "{{ notify_target }}"
+                        data:
+                          title: "BT Schedule – Slot 1 (comfort mode)"
+                          message: >
+                            ⏰ {{ now().strftime('%H:%M') }} – Slot 1 skipped:
+                            comfort mode active. Applied '{{ comfort_mode_preset }}' preset.
               # ── Nobody home → vacation preset ────────────────────────────────
               - conditions:
                   - condition: template
@@ -795,6 +952,24 @@ action:
           - choose:
               - conditions:
                   - condition: template
+                    value_template: "{{ comfort_mode_active and not schedule_paused }}"
+                sequence:
+                  - service: climate.set_preset_mode
+                    data:
+                      preset_mode: "{{ comfort_mode_preset }}"
+                    target: !input thermostat_target
+                  - if:
+                      - condition: template
+                        value_template: "{{ enable_notify and notify_target != '' }}"
+                    then:
+                      - service: "{{ notify_target }}"
+                        data:
+                          title: "BT Schedule – Slot 2 (comfort mode)"
+                          message: >
+                            ⏰ {{ now().strftime('%H:%M') }} – Slot 2 skipped:
+                            comfort mode active. Applied '{{ comfort_mode_preset }}' preset.
+              - conditions:
+                  - condition: template
                     value_template: "{{ enable_presence_mode and not anyone_home }}"
                 sequence:
                   - service: climate.set_preset_mode
@@ -845,6 +1020,24 @@ action:
             value_template: "{{ not schedule_paused }}"
         sequence:
           - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ comfort_mode_active and not schedule_paused }}"
+                sequence:
+                  - service: climate.set_preset_mode
+                    data:
+                      preset_mode: "{{ comfort_mode_preset }}"
+                    target: !input thermostat_target
+                  - if:
+                      - condition: template
+                        value_template: "{{ enable_notify and notify_target != '' }}"
+                    then:
+                      - service: "{{ notify_target }}"
+                        data:
+                          title: "BT Schedule – Slot 3 (comfort mode)"
+                          message: >
+                            ⏰ {{ now().strftime('%H:%M') }} – Slot 3 skipped:
+                            comfort mode active. Applied '{{ comfort_mode_preset }}' preset.
               - conditions:
                   - condition: template
                     value_template: "{{ enable_presence_mode and not anyone_home }}"
@@ -899,6 +1092,24 @@ action:
           - choose:
               - conditions:
                   - condition: template
+                    value_template: "{{ comfort_mode_active and not schedule_paused }}"
+                sequence:
+                  - service: climate.set_preset_mode
+                    data:
+                      preset_mode: "{{ comfort_mode_preset }}"
+                    target: !input thermostat_target
+                  - if:
+                      - condition: template
+                        value_template: "{{ enable_notify and notify_target != '' }}"
+                    then:
+                      - service: "{{ notify_target }}"
+                        data:
+                          title: "BT Schedule – Slot 4 (comfort mode)"
+                          message: >
+                            ⏰ {{ now().strftime('%H:%M') }} – Slot 4 skipped:
+                            comfort mode active. Applied '{{ comfort_mode_preset }}' preset.
+              - conditions:
+                  - condition: template
                     value_template: "{{ enable_presence_mode and not anyone_home }}"
                 sequence:
                   - service: climate.set_preset_mode
@@ -949,6 +1160,25 @@ action:
                   - condition: template
                     value_template: "{{ schedule_paused }}"
                 sequence: []
+              # Comfort mode override
+              - conditions:
+                  - condition: template
+                    value_template: "{{ comfort_mode_active }}"
+                sequence:
+                  - service: climate.set_preset_mode
+                    data:
+                      preset_mode: "{{ comfort_mode_preset }}"
+                    target: !input thermostat_target
+                  - if:
+                      - condition: template
+                        value_template: "{{ enable_notify and notify_target != '' }}"
+                    then:
+                      - service: "{{ notify_target }}"
+                        data:
+                          title: "BT Schedule – Startup recovery (comfort mode)"
+                          message: >
+                            🔄 Startup: comfort mode active – applied
+                            '{{ comfort_mode_preset }}' preset.
               # Nobody home → vacation preset
               - conditions:
                   - condition: template
@@ -1004,6 +1234,14 @@ action:
           - choose:
               - conditions:
                   - condition: template
+                    value_template: "{{ comfort_mode_active }}"
+                sequence:
+                  - service: climate.set_preset_mode
+                    data:
+                      preset_mode: "{{ comfort_mode_preset }}"
+                    target: !input thermostat_target
+              - conditions:
+                  - condition: template
                     value_template: "{{ enable_presence_mode and not anyone_home }}"
                 sequence:
                   - service: climate.set_preset_mode
@@ -1035,20 +1273,30 @@ action:
           - condition: template
             value_template: "{{ enable_presence_mode and not schedule_paused }}"
         sequence:
-          - service: climate.set_preset_mode
-            data:
-              preset_mode: "{{ current_schedule_preset }}"
-            target: !input thermostat_target
-          - if:
-              - condition: template
-                value_template: "{{ enable_notify and notify_target != '' }}"
-            then:
-              - service: "{{ notify_target }}"
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ comfort_mode_active }}"
+                sequence:
+                  - service: climate.set_preset_mode
+                    data:
+                      preset_mode: "{{ comfort_mode_preset }}"
+                    target: !input thermostat_target
+            default:
+              - service: climate.set_preset_mode
                 data:
-                  title: "BT Schedule – Welcome home"
-                  message: >
-                    👋 Someone arrived – resumed Slot {{ active_slot }}
-                    preset '{{ current_schedule_preset }}'.
+                  preset_mode: "{{ current_schedule_preset }}"
+                target: !input thermostat_target
+              - if:
+                  - condition: template
+                    value_template: "{{ enable_notify and notify_target != '' }}"
+                then:
+                  - service: "{{ notify_target }}"
+                    data:
+                      title: "BT Schedule – Welcome home"
+                      message: >
+                        👋 Someone arrived – resumed Slot {{ active_slot }}
+                        preset '{{ current_schedule_preset }}'.
 
       # ════════════════════════════════════════════════════════════════════════
       # PRESENCE: last person left → apply vacation preset
@@ -1064,17 +1312,27 @@ action:
           - condition: template
             value_template: "{{ not anyone_home }}"
         sequence:
-          - service: climate.set_preset_mode
-            data:
-              preset_mode: "{{ vacation_preset }}"
-            target: !input thermostat_target
-          - if:
-              - condition: template
-                value_template: "{{ enable_notify and notify_target != '' }}"
-            then:
-              - service: "{{ notify_target }}"
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ comfort_mode_active }}"
+                sequence:
+                  - service: climate.set_preset_mode
+                    data:
+                      preset_mode: "{{ comfort_mode_preset }}"
+                    target: !input thermostat_target
+            default:
+              - service: climate.set_preset_mode
                 data:
-                  title: "BT Schedule – Nobody home"
-                  message: >
-                    🚪 Everyone left – applied '{{ vacation_preset }}' preset
-                    until someone returns.
+                  preset_mode: "{{ vacation_preset }}"
+                target: !input thermostat_target
+              - if:
+                  - condition: template
+                    value_template: "{{ enable_notify and notify_target != '' }}"
+                then:
+                  - service: "{{ notify_target }}"
+                    data:
+                      title: "BT Schedule – Nobody home"
+                      message: >
+                        🚪 Everyone left – applied '{{ vacation_preset }}' preset
+                        until someone returns.
